@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: lumina-media-downloader
+    runtime: docker
+    plan: starter
+    healthCheckPath: /health
+    envVars:
+      - key: AGGREGATOR_BASE_URL
+        value: https://media-source-aggregator-1.onrender.com
+      - key: MAX_CONCURRENT_DOWNLOADS
+        value: "2"
