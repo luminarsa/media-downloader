@@ -92,6 +92,13 @@ async def _run_ffmpeg(url: str, output: Path):
             process.kill()
             await process.communicate()
             raise HTTPException(504, "The media conversion exceeded the configured time limit.")
+        except BaseException:
+            # Do not leave FFmpeg running if the client disconnects or the
+            # ASGI request is cancelled while a conversion is in progress.
+            if process.returncode is None:
+                process.kill()
+                await process.communicate()
+            raise
         return process.returncode, stderr.decode("utf-8", errors="replace")[-3000:]
 
     # First try a fast stream-copy/remux. Re-encode only when the input codecs
@@ -140,7 +147,7 @@ async def _download(media_type: str, tmdb_id: int, season: int | None, episode: 
                 headers={"Cache-Control": "no-store"},
                 background=BackgroundTask(shutil.rmtree, temp_dir, ignore_errors=True),
             )
-        except Exception:
+        except BaseException:
             shutil.rmtree(temp_dir, ignore_errors=True)
             raise
 
