@@ -4,6 +4,7 @@ import os
 import shutil
 import tempfile
 from pathlib import Path
+from urllib.parse import urlsplit
 from starlette.background import BackgroundTask
 
 from fastapi import FastAPI, HTTPException, Query
@@ -25,6 +26,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 _download_slots = asyncio.Semaphore(MAX_CONCURRENT_DOWNLOADS)
+DEFAULT_USER_AGENT = os.getenv("SOURCE_USER_AGENT", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 
 
 @app.get("/")
@@ -71,21 +73,28 @@ async def tv_available(tmdb_id: int, season: int, episode: int):
     return await _available("tv", tmdb_id, season, episode)
 
 
+def _source_headers(url: str) -> str:
+    parsed = urlsplit(url)
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    referer = os.getenv("SOURCE_REFERER", f"{origin}/")
+    configured_origin = os.getenv("SOURCE_ORIGIN", origin)
+    return f"Referer: {referer}\r\nOrigin: {configured_origin}\r\n"
+
+
 async def _run_ffmpeg(url: str, output: Path):
     if not shutil.which(FFMPEG_PATH) and not Path(FFMPEG_PATH).exists():
         raise HTTPException(503, "FFmpeg is not installed on this service.")
 
     common = [
         FFMPEG_PATH, "-hide_banner", "-loglevel", "error", "-y",
+        "-user_agent", DEFAULT_USER_AGENT, "-headers", _source_headers(url),
         "-protocol_whitelist", "file,http,https,tcp,tls,crypto",
         "-allowed_extensions", "ALL", "-i", url,
         "-map", "0:v:0?", "-map", "0:a:0?",
     ]
 
     async def execute(command):
-        process = await asyncio.create_subprocess_exec(
-            *command, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE
-        )
+        process = await asyncio.create_subprocess_exec(*command, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
         try:
             _, stderr = await asyncio.wait_for(process.communicate(), timeout=DOWNLOAD_TIMEOUT_SECONDS)
         except asyncio.TimeoutError:
@@ -93,36 +102,30 @@ async def _run_ffmpeg(url: str, output: Path):
             await process.communicate()
             raise HTTPException(504, "The media conversion exceeded the configured time limit.")
         except BaseException:
-            # Do not leave FFmpeg running if the client disconnects or the
-            # ASGI request is cancelled while a conversion is in progress.
             if process.returncode is None:
                 process.kill()
                 await process.communicate()
             raise
         return process.returncode, stderr.decode("utf-8", errors="replace")[-3000:]
 
-    # First try a fast stream-copy/remux. Re-encode only when the input codecs
-    # or container cannot be represented as a playable MP4.
     code, error = await execute(common + ["-c", "copy", "-movflags", "+faststart", str(output)])
     if code == 0 and output.exists() and output.stat().st_size > 0:
         return
-
     output.unlink(missing_ok=True)
-    fallback = common + [
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-        "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(output),
-    ]
+
+    if "403 forbidden" in error.lower() or "401 unauthorized" in error.lower():
+        raise HTTPException(502, detail={
+            "message": "The source server denied access to this HLS stream.",
+            "ffmpeg_error": error,
+            "hint": "The source may require a provider-specific Referer, Origin, cookie, or a fresh playback URL."
+        })
+
+    fallback = common + ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(output)]
     code, fallback_error = await execute(fallback)
     if code != 0 or not output.exists() or output.stat().st_size == 0:
         output.unlink(missing_ok=True)
         logger.error("FFmpeg failed: %s", fallback_error or error)
-        raise HTTPException(
-            502,
-            detail={
-                "message": "The selected HLS source could not be converted to MP4.",
-                "ffmpeg_error": fallback_error or error,
-            },
-        )
+        raise HTTPException(502, detail={"message": "The selected HLS source could not be converted to MP4.", "ffmpeg_error": fallback_error or error})
 
 
 async def _download(media_type: str, tmdb_id: int, season: int | None, episode: int | None, quality: str | None, lang: str | None):
@@ -137,16 +140,24 @@ async def _download(media_type: str, tmdb_id: int, season: int | None, episode: 
         temp_dir = Path(tempfile.mkdtemp(prefix="lumina-", dir=str(DOWNLOAD_DIR)))
         output = temp_dir / filename
         try:
-            await _run_ffmpeg(selected["_url"], output)
-            # Starlette removes the per-request temporary directory after the
-            # response has finished streaming the MP4 to the browser.
-            return FileResponse(
-                path=output,
-                media_type="video/mp4",
-                filename=filename,
-                headers={"Cache-Control": "no-store"},
-                background=BackgroundTask(shutil.rmtree, temp_dir, ignore_errors=True),
-            )
+            urls = selected.get("_urls") or [selected["_url"]]
+            last_error = None
+            for index, source_url in enumerate(urls):
+                try:
+                    await _run_ffmpeg(source_url, output)
+                    break
+                except HTTPException as exc:
+                    detail = exc.detail if isinstance(exc.detail, dict) else {}
+                    last_error = detail
+                    message = str(detail.get("message", ""))
+                    if index < len(urls) - 1 and ("denied access" in message.lower() or "403" in str(detail).lower()):
+                        logger.warning("Source candidate %s was denied; trying the next aggregator playback candidate.", index + 1)
+                        continue
+                    raise
+            else:
+                raise HTTPException(502, detail=last_error or {"message": "All source candidates failed."})
+
+            return FileResponse(path=output, media_type="video/mp4", filename=filename, headers={"Cache-Control": "no-store"}, background=BackgroundTask(shutil.rmtree, temp_dir, ignore_errors=True))
         except BaseException:
             shutil.rmtree(temp_dir, ignore_errors=True)
             raise
