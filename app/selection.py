@@ -65,30 +65,39 @@ def public_variant(variant):
                           for t in (variant.get("available_subtitles") or []) if isinstance(t, dict)],
             "source": variant["_resolver"].get("label")}
 
-def select_variant(catalogue, quality, language):
+def select_variants(catalogue, quality, language):
+    """Return every matching source, ordered by preferred language and quality."""
     variants = collect_variants(catalogue)
     if not variants:
         raise HTTPException(404, detail={"message": "No downloadable source variants were returned.", "status": catalogue.get("status")})
+
     requested_lang = lang_code(language) if language else None
     if requested_lang:
-        language_matches = [v for v in variants if requested_lang in _variant_languages(v)]
-        if not language_matches:
+        candidates = [v for v in variants if requested_lang in _variant_languages(v)]
+        if not candidates:
             available = sorted({code for v in variants for code in _variant_languages(v)})
             raise HTTPException(404, detail={"message": f"No source is available in language '{language}'.", "available_languages": available})
     else:
-        language_matches = [v for v in variants if "en" in _variant_languages(v)] or variants
+        english = [v for v in variants if "en" in _variant_languages(v)]
+        candidates = english or variants
+
     if quality is not None:
         requested_height = quality_number(quality)
         if requested_height:
-            quality_matches = [v for v in language_matches if quality_number(v.get("quality")) == requested_height]
+            candidates = [v for v in candidates if quality_number(v.get("quality")) == requested_height]
         else:
-            quality_matches = [v for v in language_matches if str(v.get("quality", "")).lower() == str(quality).lower()]
-        if not quality_matches:
-            choices = [public_variant(v) for v in language_matches]
-            raise HTTPException(404, detail={"message": f"Requested quality '{quality}' is not available for the selected language.", "available_variants": choices})
-        candidates = quality_matches
-    else:
-        highest = max(quality_number(v.get("quality")) for v in language_matches)
-        candidates = [v for v in language_matches if quality_number(v.get("quality")) == highest] if highest else language_matches
-    candidates.sort(key=lambda v: ("en" in _variant_languages(v), quality_number(v.get("quality"))), reverse=True)
-    return candidates[0]
+            candidates = [v for v in candidates if str(v.get("quality", "")).lower() == str(quality).lower()]
+        if not candidates:
+            raise HTTPException(404, detail={
+                "message": f"Requested quality '{quality}' is not available for the selected language.",
+                "available_variants": [public_variant(v) for v in variants]
+            })
+
+    # Highest quality is attempted first; every other matching source remains
+    # eligible as a fallback when quality was not explicitly constrained.
+    candidates.sort(key=lambda v: quality_number(v.get("quality")), reverse=True)
+    return candidates
+
+def select_variant(catalogue, quality, language):
+    """Backward-compatible single-result helper."""
+    return select_variants(catalogue, quality, language)[0]
