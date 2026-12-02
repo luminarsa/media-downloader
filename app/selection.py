@@ -27,17 +27,18 @@ def _variant_languages(variant):
             values.extend([track.get("language_code"), track.get("language"), track.get("lang")])
     return {lang_code(v) for v in values if lang_code(v)}
 
-def _variant_url(variant):
+def _variant_urls(variant):
     details = variant.get("url_details") or {}
     candidates = details.get("playback_candidates") or []
+    urls = []
     for candidate in candidates:
         url = candidate.get("url") if isinstance(candidate, dict) else None
-        if isinstance(url, str) and url.startswith(("https://", "http://")):
-            return url
+        if isinstance(url, str) and url.startswith(("https://", "http://")) and url not in urls:
+            urls.append(url)
     url = variant.get("url")
-    if isinstance(url, str) and url.startswith(("https://", "http://")):
-        return url
-    return None
+    if isinstance(url, str) and url.startswith(("https://", "http://")) and url not in urls:
+        urls.append(url)
+    return urls
 
 def collect_variants(catalogue):
     output = []
@@ -45,9 +46,12 @@ def collect_variants(catalogue):
         if not isinstance(resolver, dict) or not resolver.get("success"):
             continue
         for variant in resolver.get("variants", []):
-            if not isinstance(variant, dict) or not _variant_url(variant):
+            if not isinstance(variant, dict):
                 continue
-            output.append({**variant, "_url": _variant_url(variant), "_resolver": {
+            urls = _variant_urls(variant)
+            if not urls:
+                continue
+            output.append({**variant, "_url": urls[0], "_urls": urls, "_resolver": {
                 "id": resolver.get("id"), "label": resolver.get("label"),
                 "engine": resolver.get("resolve_engine"), "engine_tag": resolver.get("engine_tag")
             }})
@@ -86,6 +90,5 @@ def select_variant(catalogue, quality, language):
     else:
         highest = max(quality_number(v.get("quality")) for v in language_matches)
         candidates = [v for v in language_matches if quality_number(v.get("quality")) == highest] if highest else language_matches
-    # Stable preference: English, then highest numeric quality, then first resolver order.
     candidates.sort(key=lambda v: ("en" in _variant_languages(v), quality_number(v.get("quality"))), reverse=True)
     return candidates[0]
