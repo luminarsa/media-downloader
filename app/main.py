@@ -1,0 +1,106 @@
+import asyncio
+import logging
+import os
+import shutil
+import tempfile
+from pathlib import Path
+from urllib.parse import quote
+
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+
+from app.aggregator import get_catalogue
+from app.config import APP_NAME, DOWNLOAD_DIR, FFMPEG_PATH, MAX_CONCURRENT_DOWNLOADS, DOWNLOAD_TIMEOUT_SECONDS
+from app.selection import collect_variants, public_variant, select_variant
+
+logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
+logger = logging.getLogger("lumina-media-downloader")
+app = FastAPI(title=APP_NAME, version="1.0.0", description="HLS-to-MP4 downloads using Lumina's media source aggregator.")
+app.add_middleware(CORSMiddleware, allow_origins=[x.strip() for x in os.getenv("CORS_ALLOW_ORIGINS", "*").split(",") if x.strip()], allow_credentials=False, allow_methods=["GET", "OPTIONS"], allow_headers=["*"])
+_download_slots = asyncio.Semaphore(MAX_CONCURRENT_DOWNLOADS)
+
+@app.get("/")
+def root():
+    return {"name": APP_NAME, "status": "running", "docs": "/docs", "health": "/health"}
+
+@app.get("/health")
+def health():
+    return {"status": "healthy", "service": "media-downloader", "ffmpeg": shutil.which(FFMPEG_PATH) or FFMPEG_PATH}
+
+async def _catalogue(media_type: str, tmdb_id: int, season: int | None = None, episode: int | None = None):
+    try:
+        return await get_catalogue(media_type, tmdb_id, season, episode)
+    except RuntimeError as exc:
+        logger.exception("Aggregator request failed")
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+async def _available(media_type: str, tmdb_id: int, season: int | None = None, episode: int | None = None):
+    catalogue = await _catalogue(media_type, tmdb_id, season, episode)
+    variants = collect_variants(catalogue)
+    return {"status": catalogue.get("status"), "request": catalogue.get("request"),
+            "total_variants": len(variants), "available_variants": [public_variant(v) for v in variants],
+            "available_qualities": sorted({str(v.get("quality")) for v in variants if v.get("quality")}, key=lambda q: (0 if any(c.isdigit() for c in q) else 1, -int(''.join(c for c in q if c.isdigit()) or 0))),
+            "available_languages": sorted({code for v in variants for code in __import__('app.selection', fromlist=['_variant_languages'])._variant_languages(v)})}
+
+@app.get("/api/download/movie/{tmdb_id}/available")
+async def movie_available(tmdb_id: int):
+    return await _available("movie", tmdb_id)
+
+@app.get("/api/download/tv/{tmdb_id}/{season}/{episode}/available")
+async def tv_available(tmdb_id: int, season: int, episode: int):
+    if season < 1 or episode < 1:
+        raise HTTPException(422, "season and episode must be >= 1")
+    return await _available("tv", tmdb_id, season, episode)
+
+async def _run_ffmpeg(url: str, output: Path):
+    if not shutil.which(FFMPEG_PATH) and not Path(FFMPEG_PATH).exists():
+        raise HTTPException(503, "FFmpeg is not installed on this service.")
+    base = [FFMPEG_PATH, "-hide_banner", "-loglevel", "error", "-y", "-protocol_whitelist", "file,http,https,tcp,tls,crypto", "-allowed_extensions", "ALL", "-i", url, "-map", "0:v:0?", "-map", "0:a:0?", "-c", "copy", "-movflags", "+faststart", "-bsf:a", "aac_adtstoasc", str(output)]
+    async def execute(command):
+        process = await asyncio.create_subprocess_exec(*command, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+        try:
+            _, stderr = await asyncio.wait_for(process.communicate(), timeout=DOWNLOAD_TIMEOUT_SECONDS)
+        except asyncio.TimeoutError:
+            process.kill(); await process.communicate()
+            raise HTTPException(504, "The media conversion exceeded the configured time limit.")
+        return process.returncode, stderr.decode("utf-8", errors="replace")[-3000:]
+    code, error = await execute(base)
+    if code == 0 and output.exists() and output.stat().st_size > 0:
+        return
+    output.unlink(missing_ok=True)
+    # Some HLS sources need a container/codec conversion for reliable MP4 playback.
+    fallback = base[:-1] + ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(output)]
+    code, fallback_error = await execute(fallback)
+    if code != 0 or not output.exists() or output.stat().st_size == 0:
+        output.unlink(missing_ok=True)
+        logger.error("FFmpeg failed: %s", fallback_error or error)
+        raise HTTPException(502, detail={"message": "The selected HLS source could not be converted to MP4.", "ffmpeg_error": fallback_error or error})
+
+async def _download(media_type: str, tmdb_id: int, season: int | None, episode: int | None, quality: str | None, lang: str | None):
+    catalogue = await _catalogue(media_type, tmdb_id, season, episode)
+    selected = select_variant(catalogue, quality, lang)
+    safe_quality = str(selected.get("quality") or "source").replace("/", "-")
+    suffix = f"_S{season:02d}E{episode:02d}" if media_type == "tv" else ""
+    filename = f"{media_type}_{tmdb_id}{suffix}_{safe_quality}.mp4"
+    DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    async with _download_slots:
+        temp_dir = Path(tempfile.mkdtemp(prefix="lumina-", dir=str(DOWNLOAD_DIR)))
+        output = temp_dir / filename
+        try:
+            await _run_ffmpeg(selected["_url"], output)
+            return FileResponse(path=output, media_type="video/mp4", filename=filename,
+                                headers={"Cache-Control": "no-store"}, background=None)
+        except Exception:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            raise
+
+@app.get("/api/download/movie/{tmdb_id}")
+async def download_movie(tmdb_id: int, quality: str | None = Query(default=None), lang: str | None = Query(default=None)):
+    return await _download("movie", tmdb_id, None, None, quality, lang)
+
+@app.get("/api/download/tv/{tmdb_id}/{season}/{episode}")
+async def download_tv(tmdb_id: int, season: int, episode: int, quality: str | None = Query(default=None), lang: str | None = Query(default=None)):
+    if season < 1 or episode < 1:
+        raise HTTPException(422, "season and episode must be >= 1")
+    return await _download("tv", tmdb_id, season, episode, quality, lang)
