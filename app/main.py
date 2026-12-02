@@ -13,7 +13,7 @@ from fastapi.responses import FileResponse
 
 from app.aggregator import get_catalogue
 from app.config import APP_NAME, DOWNLOAD_DIR, FFMPEG_PATH, MAX_CONCURRENT_DOWNLOADS, DOWNLOAD_TIMEOUT_SECONDS
-from app.selection import collect_variants, public_variant, select_variant, _variant_languages
+from app.selection import collect_variants, public_variant, select_variants, _variant_languages
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 logger = logging.getLogger("lumina-media-downloader")
@@ -130,8 +130,10 @@ async def _run_ffmpeg(url: str, output: Path):
 
 async def _download(media_type: str, tmdb_id: int, season: int | None, episode: int | None, quality: str | None, lang: str | None):
     catalogue = await _catalogue(media_type, tmdb_id, season, episode)
-    selected = select_variant(catalogue, quality, lang)
-    safe_quality = str(selected.get("quality") or "source").replace("/", "-").replace("\\", "-")
+    candidates = select_variants(catalogue, quality, lang)
+    # Filename uses the requested quality, or the best matching source quality.
+    chosen_quality = quality or candidates[0].get("quality") or "source"
+    safe_quality = str(chosen_quality).replace("/", "-").replace("\\", "-")
     suffix = f"_S{season:02d}E{episode:02d}" if media_type == "tv" else ""
     filename = f"{media_type}_{tmdb_id}{suffix}_{safe_quality}.mp4"
     DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
@@ -139,25 +141,43 @@ async def _download(media_type: str, tmdb_id: int, season: int | None, episode: 
     async with _download_slots:
         temp_dir = Path(tempfile.mkdtemp(prefix="lumina-", dir=str(DOWNLOAD_DIR)))
         output = temp_dir / filename
+        attempts = []
         try:
-            urls = selected.get("_urls") or [selected["_url"]]
-            last_error = None
-            for index, source_url in enumerate(urls):
-                try:
-                    await _run_ffmpeg(source_url, output)
-                    break
-                except HTTPException as exc:
-                    detail = exc.detail if isinstance(exc.detail, dict) else {}
-                    last_error = detail
-                    message = str(detail.get("message", ""))
-                    if index < len(urls) - 1 and ("denied access" in message.lower() or "403" in str(detail).lower()):
-                        logger.warning("Source candidate %s was denied; trying the next aggregator playback candidate.", index + 1)
-                        continue
-                    raise
-            else:
-                raise HTTPException(502, detail=last_error or {"message": "All source candidates failed."})
-
-            return FileResponse(path=output, media_type="video/mp4", filename=filename, headers={"Cache-Control": "no-store"}, background=BackgroundTask(shutil.rmtree, temp_dir, ignore_errors=True))
+            total_attempts = sum(len(v.get("_urls") or [v["_url"]]) for v in candidates)
+            attempt_number = 0
+            for variant in candidates:
+                for source_url in (variant.get("_urls") or [variant["_url"]]):
+                    attempt_number += 1
+                    try:
+                        logger.info("Trying source %d/%d (%s, %s)", attempt_number, total_attempts, variant.get("quality"), variant.get("_resolver", {}).get("label"))
+                        await _run_ffmpeg(source_url, output)
+                        logger.info("Download succeeded using source %d/%d", attempt_number, total_attempts)
+                        return FileResponse(
+                            path=output,
+                            media_type="video/mp4",
+                            filename=filename,
+                            headers={"Cache-Control": "no-store"},
+                            background=BackgroundTask(shutil.rmtree, temp_dir, ignore_errors=True),
+                        )
+                    except HTTPException as exc:
+                        output.unlink(missing_ok=True)
+                        if exc.status_code in (503, 504):
+                            raise
+                        detail = exc.detail if isinstance(exc.detail, dict) else {"message": str(exc.detail)}
+                        attempts.append({
+                            "source": variant.get("_resolver", {}).get("label"),
+                            "quality": variant.get("quality"),
+                            "url_host": urlsplit(source_url).netloc,
+                            "error": detail.get("ffmpeg_error") or detail.get("message"),
+                        })
+                        logger.warning("Source attempt %d/%d failed; moving to next matching source: %s", attempt_number, total_attempts, detail.get("message"))
+            raise HTTPException(502, detail={
+                "message": "Every source matching the requested quality and language failed.",
+                "attempted_sources": len(attempts),
+                "failures": attempts[-10:],
+                "requested_quality": quality,
+                "requested_language": lang,
+            })
         except BaseException:
             shutil.rmtree(temp_dir, ignore_errors=True)
             raise
